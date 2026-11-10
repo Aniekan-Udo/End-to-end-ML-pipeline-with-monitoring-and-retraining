@@ -1,33 +1,20 @@
 import os
-import io
 import mlflow
-import pandas as pd
 from mlflow import MlflowClient
 from prefect import flow, task
 from dotenv import load_dotenv
 
 from extraction import CSVExtractor, PostgresExtractor, BigQueryExtractor
 from preprocessing import FeatureEngineer, Preprocessor
+from promotion import save_candidate_preprocessing, validate_and_promote
 from train import MLTrainer
-from validate import Validator
 from model_config import ModelFactory
-
-# FIX: import MinIO helpers — replaces all local joblib.dump calls
-from minio_storage import save, preprocessor_key
 
 load_dotenv()
 mlflow.set_tracking_uri(os.getenv("MLFLOW_TRACKING_URI"))
 
 
 
-class MLflowClientSingleton:
-    _instance = None
-
-    @classmethod
-    def get(cls) -> MlflowClient:
-        if cls._instance is None:
-            cls._instance = MlflowClient()
-        return cls._instance
     
 
 def get_extractor(source: str, config: dict | None = None):
@@ -51,28 +38,16 @@ def retrain_extract(source: str, query: str, config: dict | None = None):
 def retrain_feature_engineer(df):
     fe = FeatureEngineer(df)
     fe.cleaning()
-    return fe.transform()
+    return fe.transform(), fe.clip_bounds
 
 
 @task(name="retrain preprocess")
-def retrain_preprocess(df, target_col):
-    from minio_storage import save, save_parquet, preprocessor_key
-
+def retrain_preprocess(df, target_col, clip_bounds):
     preprocessor = Preprocessor(df)
     X_train, X_test, X_val, y_train, y_test, y_val = preprocessor.run(target_col=target_col)
     feature_names = preprocessor.get_feature_names_out()
 
-    mlflow.set_experiment("fraud-detection-retraining")
-
-    with mlflow.start_run(run_name="preprocessor"):
-        # Save preprocessor
-        preprocessor_uri = save(preprocessor, preprocessor_key())
-        mlflow.log_param("preprocessor_minio_uri", preprocessor_uri)
-
-        # Save reference data to MinIO and log URI to MLflow for downstream validation and drift detection
-        bucket = os.getenv("MINIO_BUCKET", "mlflow-artifacts")
-        reference_uri = save_parquet(df, "reference/reference_data.parquet")
-        mlflow.log_param("reference_data_minio_uri", reference_uri)
+    save_candidate_preprocessing(preprocessor, clip_bounds)
 
     return X_train, X_test, X_val, y_train, y_test, y_val, preprocessor, feature_names
 
@@ -83,46 +58,9 @@ def retrain_train(X_train, y_train, feature_names):
 
 
 @task(name="retrain validate and promote")
-def retrain_validate_and_promote(X_val, y_val):
-    model_config = ModelFactory()
+def retrain_validate_and_promote(*args, **kwargs):
     mlflow.set_experiment("fraud-detection-retraining")
-
-    with mlflow.start_run(run_name="validation"):
-        validator = Validator(
-            model_names=list(model_config.available_models()),
-            X_val=X_val,
-            y_val=y_val
-        )
-        results = validator.evaluate()
-
-        for name, metrics in results.items():
-            with mlflow.start_run(run_name=name, nested=True):
-                mlflow.log_metrics(metrics)
-
-    best = validator.best_model(results)
-
-    client = MLflowClientSingleton.get()
-    latest_version = client.get_latest_versions(f"fraud-{best}")[0].version
-
-    # Save previous production for rollback before promoting new version
-    try:
-        current_prod = client.get_model_version_by_alias(f"fraud-{best}", "production")
-        client.set_registered_model_alias(
-            name=f"fraud-{best}",
-            alias="previous-production",
-            version=current_prod.version
-        )
-    except Exception:
-        pass  # no current production version exists yet — first retrain
-
-    # Promote new version to production
-    client.set_registered_model_alias(
-        name=f"fraud-{best}",
-        alias="production",
-        version=latest_version
-    )
-
-    return best
+    return validate_and_promote(*args, **kwargs)
 
 
 @flow(name="Retraining Pipeline")
@@ -131,11 +69,13 @@ def retrain_pipeline(
     query: str,
     target_col: str = "is_fraud",
     extractor_config: dict | None = None,
-    trigger_reason: str = "manual"
+    trigger_reason: str = "manual",
+    do_tuning: bool = True,
+    n_trials: int = 30,
 ):
     mlflow.set_experiment("fraud-detection-retraining")
     # Set trigger metadata as experiment tags (available outside of a run context)
-    client = MLflowClientSingleton.get()
+    client = MlflowClient()
     experiment = client.get_experiment_by_name("fraud-detection-retraining")
     if experiment:
         client.set_experiment_tag(experiment.experiment_id, "trigger", trigger_reason)
@@ -143,14 +83,18 @@ def retrain_pipeline(
 
 
     df = retrain_extract(source, query, extractor_config)
-    df = retrain_feature_engineer(df)
+    df, clip_bounds = retrain_feature_engineer(df)
 
-    X_train, X_test, X_val, y_train, y_test, y_val, preprocessor, feature_names = retrain_preprocess(df, target_col)
+    X_train, X_test, X_val, y_train, y_test, y_val, preprocessor, feature_names = retrain_preprocess(
+        df, target_col, clip_bounds
+    )
 
     retrain_train(X_train, y_train, feature_names)
-    best = retrain_validate_and_promote(X_val, y_val)
-
-    return best
+    return retrain_validate_and_promote(
+        ModelFactory().available_models(), X_train, y_train, X_val, y_val, X_test, y_test,
+        preprocessor.X_test_raw, feature_names, reference_df=df,
+        do_tuning=do_tuning, n_trials=n_trials,
+    )
 
 
 if __name__ == "__main__":

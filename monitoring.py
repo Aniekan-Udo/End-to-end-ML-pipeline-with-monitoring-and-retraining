@@ -11,7 +11,7 @@ from evidently.metric_preset import DataDriftPreset, ClassificationPreset
 from evidently.metrics import ColumnDriftMetric
 from evidently.pipeline.column_mapping import ColumnMapping
 
-from minio_storage import StorageSingleton, preprocessor_key, model_key
+from minio_storage import StorageSingleton, preprocessor_key, model_key, production_pointer_key
 
 load_dotenv()
 
@@ -125,25 +125,12 @@ def score_for_drift(
     Skips silently if no production model found.
     """
     try:
-        from mlflow import MlflowClient
-
-        client = MlflowClient()
-        best_model_name = None
-
-        for model in client.search_registered_models():
-            try:
-                v = client.get_model_version_by_alias(model.name, "production")
-                if v:
-                    best_model_name = model.name.replace("fraud-", "")
-                    break
-            except Exception:
-                continue
-
-        if best_model_name is None:
+        storage = StorageSingleton.get()
+        if not storage.exists(production_pointer_key()):
             logger.warning("No production model found — skipping prediction drift scoring.")
             return reference_df, current_df
 
-        storage = StorageSingleton.get()
+        best_model_name = storage.load(production_pointer_key())["model_name"]
         preprocessor = storage.load(preprocessor_key())
         model = storage.load(model_key(best_model_name))
 

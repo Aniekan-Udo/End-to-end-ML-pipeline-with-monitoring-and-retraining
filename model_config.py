@@ -7,19 +7,19 @@ from model_tuning import XGBoostTuner, RandomForestTuner, LogisticRegressionTune
 
 _MODEL_REGISTRY = {
     "RandomForest": {
-        "model": lambda: RandomForestClassifier(random_state=42),
+        "model": lambda: RandomForestClassifier(random_state=42, n_jobs=-1),
         "tuner": lambda: RandomForestTuner(),
         "supports_feature_importance": True,
         "supports_predict_proba": True,
     },
     "XGBoost": {
-        "model": lambda: XGBClassifier(random_state=42),
+        "model": lambda: XGBClassifier(random_state=42, n_jobs=-1),
         "tuner": lambda: XGBoostTuner(),
         "supports_feature_importance": True,
         "supports_predict_proba": True,
     },
     "LogisticRegression": {
-        "model": lambda: LogisticRegression(random_state=42),
+        "model": lambda: LogisticRegression(random_state=42, max_iter=1000),
         "tuner": lambda: LogisticRegressionTuner(),
         "supports_feature_importance": False,
         "supports_predict_proba": True,

@@ -7,7 +7,7 @@ import mlflow.sklearn
 import shap
 import logging
 
-from minio_storage import save, model_key, StorageSingleton
+from minio_storage import save, model_key, explainer_key, candidate_key, StorageSingleton
 from model_config import ModelFactory
 
 logger = logging.getLogger(__name__)
@@ -41,6 +41,9 @@ class Trainer(ABC):
 # Returns explainer and shap values.
 # ─────────────────────────────────────────────
 
+SHAP_SAMPLE_SIZE = 5000
+
+
 def _compute_shap(model, X: np.ndarray, feature_names: list) -> tuple:
     """
     Computes SHAP values for tree-based models.
@@ -52,6 +55,11 @@ def _compute_shap(model, X: np.ndarray, feature_names: list) -> tuple:
     For non-tree models (LogisticRegression) falls back
     to LinearExplainer cleanly.
     """
+    # A sample is enough for global importance and keeps retraining fast.
+    if X.shape[0] > SHAP_SAMPLE_SIZE:
+        rows = np.random.default_rng(42).choice(X.shape[0], SHAP_SAMPLE_SIZE, replace=False)
+        X = X[rows]
+
     try:
         # Tree-based models — fast and exact
         explainer = shap.TreeExplainer(model)
@@ -73,7 +81,7 @@ def _compute_shap(model, X: np.ndarray, feature_names: list) -> tuple:
         "shap_importance": np.abs(shap_values).mean(axis=0)
     }).sort_values("shap_importance", ascending=False)
 
-    return explainer, shap_values, importance_df
+    return explainer, shap_values, importance_df, X
 
 
 def _save_shap_artifacts(
@@ -117,8 +125,7 @@ def _save_shap_artifacts(
     # 4. Save explainer to MinIO — needed at inference time
     # for local (per-prediction) explanations
     storage = StorageSingleton.get()
-    explainer_key = f"explainers/{name}_explainer.pkl"
-    uri = storage.save(explainer, explainer_key)
+    uri = storage.save(explainer, candidate_key(explainer_key(name)))
     mlflow.log_param(f"{name}_explainer_minio_uri", uri)
 
     logger.info(f"SHAP artifacts saved for {name} — explainer at {uri}")
@@ -181,12 +188,12 @@ class MLTrainer(Trainer):
 
                 # ── SHAP explainability ──────────────────────────────────────
                 try:
-                    explainer, shap_values, shap_importance = _compute_shap(
+                    explainer, shap_values, shap_importance, X_sample = _compute_shap(
                         model, self.X_train, self.feature_names
                     )
                     _save_shap_artifacts(
                         name, explainer, shap_values,
-                        shap_importance, self.feature_names, self.X_train
+                        shap_importance, self.feature_names, X_sample
                     )
                     # Log top 5 most important features as MLflow params
                     # for quick visibility in MLflow UI
@@ -200,7 +207,7 @@ class MLTrainer(Trainer):
                     logger.warning(f"SHAP computation skipped for {name}: {e}")
 
                 # ── Save model to MinIO ──────────────────────────────────────
-                uri = save(model, model_key(name))
+                uri = save(model, candidate_key(model_key(name)))
                 mlflow.log_param(f"{name}_minio_uri", uri)
 
                 self._trained_models[name] = model

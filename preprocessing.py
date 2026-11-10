@@ -4,11 +4,27 @@ import numpy as np
 import logging
 import pandera.pandas as pa
 from pandera import Column, DataFrameSchema, Check
-from sklearn.model_selection import train_test_split
 
 logging.basicConfig(level=logging.INFO)
 logger = logging.getLogger(__name__)
 
+# Chronological split: train on the past, test on the future.
+TRAIN_FRACTION = 0.72
+VAL_FRACTION = 0.08
+
+# Identifiers are excluded: unique IDs carry no signal for unseen transactions.
+NUMERIC_FEATURES = [
+    "transaction_amount",
+    "previous_transactions_count",
+    "log_transaction_amount",
+    "transaction_year",
+    "transaction_month",
+    "transaction_day",
+    "transaction_hour",
+    "transaction_day_of_week",
+    "amount_by_device",
+]
+CATEGORICAL_FEATURES = ["transaction_type", "transaction_location", "device_type"]
 
 
 raw_transaction_schema = DataFrameSchema(
@@ -134,28 +150,26 @@ class FeatureEngineer(FeatureEngineerPort):
             raise
 
     def cleaning(self, amount_col: str = 'transaction_amount') -> pd.DataFrame:
-        from minio_storage import save, clip_boundary_key
-        import mlflow
-        self._validate_raw()                        
+        self.df = self.df.dropna(how="all")
+        self._validate_raw()
 
         self.df = self.df.drop_duplicates()
-        self.df = self.df.dropna(how="all")
         self.df.columns = [c.lower().strip() for c in self.df.columns]
 
         for col in self.df.columns:
             if self.df[col].isnull().mean() > 0.10:
                 self.df = self.df.dropna(subset=[col])
 
-        lower = self.df[amount_col].quantile(0.01)
-        upper = self.df[amount_col].quantile(0.99)
+        # Learn clip bounds from the training period only, so the test period
+        # cannot influence them. The caller persists self.clip_bounds.
+        times = pd.to_datetime(self.df['transaction_time'], utc=True)
+        n_train = max(1, int(len(self.df) * TRAIN_FRACTION))
+        train_rows = times.sort_values(kind="mergesort").index[:n_train]
+        lower = self.df.loc[train_rows, amount_col].quantile(0.01)
+        upper = self.df.loc[train_rows, amount_col].quantile(0.99)
         self.df[amount_col] = self.df[amount_col].clip(lower, upper)
 
         self.clip_bounds = {"lower": lower, "upper": upper}
-
-        with mlflow.start_run(run_name="clip_boundaries"):
-            uri = save(self.clip_bounds, clip_boundary_key())
-            mlflow.log_param("preprocessor_minio_uri", uri)
-            logger.info(f"Preprocessor saved to MinIO: {uri}")
         return self.df
 
     def transform(self) -> pd.DataFrame:
@@ -176,20 +190,29 @@ class FeatureEngineer(FeatureEngineerPort):
 class Preprocessor(PreprocessorPort):
     """Sklearn preprocessing — returns numpy arrays."""
 
-    def __init__(self, df: pd.DataFrame):
+    def __init__(self, df: pd.DataFrame, use_smote: bool = False):
         self.df = df.copy()
+        self.use_smote = use_smote
         self.column_transformer = None
 
+    def __getstate__(self):
+        # Only the fitted transformer is needed at inference. Never persist data.
+        return {"use_smote": self.use_smote, "column_transformer": self.column_transformer}
+
     def split(self, target_col: str = 'is_fraud'):
-        X = self.df.drop(columns=[target_col])
-        y = self.df[target_col]
-        self.X_train, self.X_test, self.y_train, self.y_test = train_test_split(
-            X, y, test_size=0.2, random_state=42)
-        self.X_train, self.X_val, self.y_train, self.y_val = train_test_split(
-            self.X_train, self.y_train, test_size=0.1, random_state=42)
-        self.X_train = self.X_train.reset_index(drop=True)
-        self.X_test  = self.X_test.reset_index(drop=True)
-        self.X_val   = self.X_val.reset_index(drop=True)
+        """Chronological train/validation/test split on transaction_time."""
+        if 'transaction_time' not in self.df.columns:
+            raise ValueError("transaction_time is required for the chronological split")
+        df = self.df.sort_values('transaction_time', kind="mergesort").reset_index(drop=True)
+        train_end = int(len(df) * TRAIN_FRACTION)
+        val_end = int(len(df) * (TRAIN_FRACTION + VAL_FRACTION))
+        X = df.drop(columns=[target_col])
+        y = df[target_col]
+        self.X_train, self.y_train = X.iloc[:train_end], y.iloc[:train_end]
+        self.X_val, self.y_val = X.iloc[train_end:val_end].reset_index(drop=True), y.iloc[train_end:val_end]
+        self.X_test, self.y_test = X.iloc[val_end:].reset_index(drop=True), y.iloc[val_end:]
+        # Untransformed test rows, used to score the current production model fairly.
+        self.X_test_raw = self.X_test.copy()
 
     def preprocess(self):
         from sklearn.pipeline import Pipeline
@@ -197,8 +220,8 @@ class Preprocessor(PreprocessorPort):
         from sklearn.compose import ColumnTransformer
         from sklearn.impute import SimpleImputer
 
-        numeric_features     = [col for col in self.X_train.columns if self.X_train[col].dtype in ['int64', 'float64']]
-        categorical_features = [col for col in self.X_train.columns if self.X_train[col].dtype == 'object']
+        numeric_features     = NUMERIC_FEATURES
+        categorical_features = CATEGORICAL_FEATURES
 
         numeric_transformer = Pipeline(steps=[
             ('imputer', SimpleImputer(strategy='median')),
@@ -229,7 +252,7 @@ class Preprocessor(PreprocessorPort):
         num_features = self.column_transformer.named_transformers_['num'].get_feature_names_out().tolist()
         cat_transformer = self.column_transformer.named_transformers_.get('cat')
         if cat_transformer is not None and hasattr(cat_transformer, 'named_steps'):
-            cat_features = cat_transformer['onehot'].get_feature_names_out().tolist()
+            cat_features = cat_transformer['onehot'].get_feature_names_out(CATEGORICAL_FEATURES).tolist()
         else:
             cat_features = []
         return num_features + cat_features
@@ -241,7 +264,8 @@ class Preprocessor(PreprocessorPort):
     def run(self, target_col: str = 'is_fraud'):
         self.split(target_col)
         X_train, X_test, X_val = self.preprocess()
-        X_train, self.y_train = self.inbalance_handling()
+        if self.use_smote:
+            X_train, self.y_train = self.inbalance_handling()
         return X_train, X_test, X_val, self.y_train, self.y_test, self.y_val
     
 

@@ -1,0 +1,241 @@
+{
+ "run_1": {
+  "best": "XGBoost",
+  "promoted": true,
+  "metrics": {
+   "f1": 0.751,
+   "recall": 0.7348,
+   "precision": 0.7678,
+   "roc_auc": 0.9962,
+   "pr_auc": 0.8219,
+   "val_pr_auc": 0.8959,
+   "threshold": 0.6222
+  },
+  "candidates": {
+   "RandomForest": {
+    "f1": 0.7628,
+    "recall": 0.7146,
+    "precision": 0.8179,
+    "roc_auc": 0.9815,
+    "pr_auc": 0.8164,
+    "val_pr_auc": 0.8831,
+    "threshold": 0.619
+   },
+   "XGBoost": {
+    "f1": 0.75,
+    "recall": 0.7424,
+    "precision": 0.7577,
+    "roc_auc": 0.9935,
+    "pr_auc": 0.8266,
+    "val_pr_auc": 0.8854,
+    "threshold": 0.5455
+   },
+   "LogisticRegression": {
+    "f1": 0.7422,
+    "recall": 0.7197,
+    "precision": 0.7661,
+    "roc_auc": 0.9934,
+    "pr_auc": 0.81,
+    "val_pr_auc": 0.8508,
+    "threshold": 0.5
+   }
+  },
+  "best_params": {
+   "n_estimators": 152,
+   "max_depth": 4,
+   "learning_rate": 0.0165,
+   "subsample": 0.9499,
+   "colsample_bytree": 0.9997,
+   "min_child_weight": 6.5474
+  }
+ },
+ "run_2": {
+  "best": "XGBoost",
+  "promoted": false,
+  "candidate_pr_auc": 0.8219,
+  "production_model": "XGBoost",
+  "production_pr_auc": 0.8219
+ },
+ "api": {
+  "prediction": [
+   0,
+   0,
+   0
+  ],
+  "confidence": [
+   0.0,
+   0.0,
+   0.009433962404727936
+  ],
+  "model_used": "XGBoost",
+  "model_version": "20261110T144806",
+  "explanation_available": true,
+  "top_reasons": [
+   {
+    "feature": "previous_transactions_count",
+    "impact": 2.4613,
+    "direction": "toward_fraud"
+   },
+   {
+    "feature": "transaction_type_refund",
+    "impact": -1.0966,
+    "direction": "away_from_fraud"
+   },
+   {
+    "feature": "transaction_amount",
+    "impact": -0.7371,
+    "direction": "away_from_fraud"
+   }
+  ]
+ },
+ "final": {
+  "model": "XGBoost",
+  "params": {
+   "objective": "binary:logistic",
+   "colsample_bytree": 0.9997,
+   "enable_categorical": false,
+   "learning_rate": 0.0165,
+   "max_depth": 4,
+   "min_child_weight": 6.5474,
+   "n_estimators": 152,
+   "n_jobs": -1,
+   "random_state": 42,
+   "subsample": 0.9499
+  },
+  "test": {
+   "rows": 20000,
+   "train_end": "2025-03-06 19:10:00+00:00",
+   "val_end": "2025-03-14 02:03:00+00:00",
+   "test_end": "2025-03-31 23:59:00+00:00",
+   "roc_auc": 0.9962,
+   "pr_auc": 0.8219,
+   "raw_pr_auc": 0.8512,
+   "val_raw_pr_auc": 0.8959,
+   "brier": 0.0069,
+   "operating_point": {
+    "threshold": 0.6222,
+    "flagged": 379,
+    "caught": 291,
+    "frauds": 396,
+    "precision": 0.7678,
+    "recall": 0.7348,
+    "f1": 0.751
+   },
+   "ci95": {
+    "roc_auc": [
+     0.9954100333046081,
+     0.99684928580723
+    ],
+    "pr_auc": [
+     0.7894784025707376,
+     0.851812172551573
+    ],
+    "precision": [
+     0.7261513792846548,
+     0.8071130699874893
+    ],
+    "recall": [
+     0.6940685518423307,
+     0.7760426606234097
+    ]
+   },
+   "calibration_deciles": [
+    {
+     "predicted": 0.0,
+     "actual": 0.0
+    },
+    {
+     "predicted": 0.0,
+     "actual": 0.0
+    },
+    {
+     "predicted": 0.0,
+     "actual": 0.0
+    },
+    {
+     "predicted": 0.0,
+     "actual": 0.0
+    },
+    {
+     "predicted": 0.0,
+     "actual": 0.0
+    },
+    {
+     "predicted": 0.0,
+     "actual": 0.0
+    },
+    {
+     "predicted": 0.0,
+     "actual": 0.0
+    },
+    {
+     "predicted": 0.0,
+     "actual": 0.0
+    },
+    {
+     "predicted": 0.0,
+     "actual": 0.0
+    },
+    {
+     "predicted": 0.213,
+     "actual": 0.198
+    }
+   ]
+  },
+  "without_previous_transactions_count": {
+   "roc_auc": 0.9212,
+   "pr_auc": 0.4285,
+   "operating_point": {
+    "threshold": 0.0786,
+    "flagged": 1303,
+    "caught": 280,
+    "frauds": 396,
+    "precision": 0.2149,
+    "recall": 0.7071,
+    "f1": 0.3296
+   }
+  },
+  "top_features": [
+   [
+    "previous_transactions_count",
+    0.688731849193573
+   ],
+   [
+    "transaction_amount",
+    0.06960254907608032
+   ],
+   [
+    "transaction_type_refund",
+    0.049974434077739716
+   ],
+   [
+    "transaction_location_London",
+    0.028126638382673264
+   ],
+   [
+    "transaction_location_New York",
+    0.027357058599591255
+   ],
+   [
+    "transaction_location_Dubai",
+    0.0247915331274271
+   ],
+   [
+    "device_type_desktop",
+    0.022026831284165382
+   ],
+   [
+    "transaction_type_payment",
+    0.021437564864754677
+   ],
+   [
+    "device_type_tablet",
+    0.017225297167897224
+   ],
+   [
+    "amount_by_device",
+    0.011390186846256256
+   ]
+  ]
+ }
+}

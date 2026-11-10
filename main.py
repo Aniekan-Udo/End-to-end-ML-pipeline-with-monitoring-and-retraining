@@ -5,16 +5,11 @@ from datetime import datetime
 from extraction import CSVExtractor, PostgresExtractor, BigQueryExtractor
 from model_config import  ModelFactory
 from preprocessing import FeatureEngineer, Preprocessor
+from promotion import save_candidate_preprocessing, validate_and_promote
 from train import MLTrainer
-from validate import Validator
-from inference import Inference
 from prefect import flow, task
-from mlflow.tracking import MlflowClient
 import mlflow
 import mlflow.sklearn
-
-
-from minio_storage import save, load, preprocessor_key
 
 logging.basicConfig(level=logging.INFO)
 logger = logging.getLogger(__name__)
@@ -35,8 +30,8 @@ class PipelineConfig(BaseModel):
     extractor: Any
     query: str
     target_col: str = "is_fraud"
-    do_tuning: bool = False
-    n_trials: int = Field(default=50, ge=1)        # ge=1 → must be >= 1
+    do_tuning: bool = True
+    n_trials: int = Field(default=30, ge=1)        # ge=1 → must be >= 1
     mlflow_uri: str = Field(default="http://localhost:5000")
     mlflow_experiment: str = "fraud-detection"
 
@@ -64,16 +59,6 @@ class PipelineConfig(BaseModel):
     
 
 
-class MLflowClientSingleton:
-    _instance = None
-
-    @classmethod
-    def get(cls) -> MlflowClient:
-        if cls._instance is None:
-            cls._instance = MlflowClient()
-        return cls._instance
-    
-    
 @task(name="extract data", description="Extract data from source")
 def extract(extractor, query, **kwargs):
     return extractor.extract_and_validate(query, **kwargs)
@@ -83,11 +68,11 @@ def extract(extractor, query, **kwargs):
 def feature_engineer(df):
     fe = FeatureEngineer(df)
     fe.cleaning()
-    return fe.transform()
+    return fe.transform(), fe.clip_bounds
 
 
 @task(name="preprocess data", description="Preprocesses the data for training")
-def preprocess(df, target_col):
+def preprocess(df, target_col, clip_bounds):
     mlflow.set_experiment("fraud-detection")
 
     preprocessor = Preprocessor(df)
@@ -95,12 +80,7 @@ def preprocess(df, target_col):
         target_col=target_col
     )
     feature_names = preprocessor.get_feature_names_out()
-   
-    # Upload preprocessor to MinIO and log the URI as an MLflow artifact reference
-    with mlflow.start_run(run_name="preprocessor"):
-        uri = save(preprocessor, preprocessor_key())
-        mlflow.log_param("preprocessor_minio_uri", uri)
-        logger.info(f"Preprocessor saved to MinIO: {uri}")
+    save_candidate_preprocessing(preprocessor, clip_bounds)
 
     return X_train, X_test, X_val, y_train, y_test, y_val, preprocessor, feature_names
 
@@ -111,78 +91,10 @@ def train(X_train, y_train, feature_names):
     trainer.train()
 
 
-@task(name="Validation Pipeline", description="Evaluates models, logs metrics to MLflow and selects the best one")
-def validate(model_names, X_val, y_val, X_test, y_test):
+@task(name="Validate and promote", description="Selects and tunes the best model, promoting it only if it beats production")
+def validate_promote(*args, **kwargs):
     mlflow.set_experiment("fraud-detection")
-
-    with mlflow.start_run(run_name="validation"):
-        validator = Validator(model_names=model_names, X_val=X_val, y_val=y_val, X_test=X_test, y_test=y_test)
-        results = validator.evaluate()
-
-        for name, metrics in results.items():
-            with mlflow.start_run(run_name=name, nested=True):
-                mlflow.log_metrics(metrics)
-
-    best = validator.best_model(results)
-    
-
-    client = MLflowClientSingleton.get()
-    latest_version = client.get_latest_versions(f"fraud-{best}")[0].version
-
-    # Save previous production for rollback before promoting new version
-    try:
-        current_prod = client.get_model_version_by_alias(f"fraud-{best}", "production")
-        client.set_registered_model_alias(
-            name=f"fraud-{best}",
-            alias="previous-production",
-            version=current_prod.version
-        )
-    except Exception:
-        pass
-
-    # Use model aliases (replaces deprecated transition_model_version_stage)
-    client.set_registered_model_alias(
-        name=f"fraud-{best}",
-        alias="production",
-        version=latest_version
-    )
-
-    return best, results
-
-
-@task(name="inference", description="Runs inference on the test set using the best model")
-def evaluate(best, X_test):
-    inference = Inference(best_model_name=best)
-    return inference.predict(X_test)
-
-
-
-@task(name="Hyperparameter Tuning", description="Tunes the hyperparameters of the best model")
-def tune_best_model(best_model_name, X_train, y_train, X_val, y_val):
-    mlflow.set_experiment("fraud-detection")
-    model_factory = ModelFactory()
-
-    tuner = model_factory.create_tuner(best_model_name)
-    best_params, best_score, study, tuned_model = tuner.tune(
-        X_train, y_train, X_val, y_val, n_trials=50
-    )
-
-
-    with mlflow.start_run(run_name=f"{best_model_name}_tuned"):
-        mlflow.log_params(best_params)
-        mlflow.log_metric("tuned_roc_auc", best_score)
-        mlflow.sklearn.log_model(
-            tuned_model,
-            artifact_path="model",
-            registered_model_name=f"fraud-{best_model_name}-tuned"
-        )
-        # Also persist tuned model to MinIO for direct loading
-        from minio_storage import model_key
-        uri = save(tuned_model, model_key(f"{best_model_name}_tuned"))
-        mlflow.log_param("tuned_model_minio_uri", uri)
-        logger.info(f"Tuned model saved to MinIO: {uri}")
-
-    return tuned_model, best_params
+    return validate_and_promote(*args, **kwargs)
 
 
 
@@ -204,8 +116,8 @@ def run_pipeline(
     extractor,
     query,
     target_col: str = "is_fraud",
-    do_tuning: bool = False,
-    n_trials: int = 50,
+    do_tuning: bool = True,
+    n_trials: int = 30,
     mlflow_uri: str = "http://localhost:5000",
     mlflow_experiment: str = "fraud-detection",
     **kwargs
@@ -231,21 +143,18 @@ def run_pipeline(
     df = extract(extractor, query, **kwargs)
     
     version_data(df, source=extractor.source)
-    df = feature_engineer(df)
+    df, clip_bounds = feature_engineer(df)
 
-    X_train, X_test, X_val, y_train, y_test, y_val, preprocessor, feature_names = preprocess(df, target_col)
+    X_train, X_test, X_val, y_train, y_test, y_val, preprocessor, feature_names = preprocess(
+        df, target_col, clip_bounds
+    )
 
     train(X_train, y_train, feature_names)
-    best, results = validate(model_factory.available_models(), X_val, y_val, X_test, y_test)
-
-    tuned_model, best_params = None, {}
-    if do_tuning:
-        tuned_model, best_params = tune_best_model(
-            best, X_train, y_train, X_val, y_val
-        )
-
-    predictions = evaluate(best, X_test)
-    return best, preprocessor, predictions, results, best_params, tuned_model
+    return validate_promote(
+        model_factory.available_models(), X_train, y_train, X_val, y_val, X_test, y_test,
+        preprocessor.X_test_raw, feature_names, reference_df=df,
+        do_tuning=config.do_tuning, n_trials=config.n_trials,
+    )
 
 
 if __name__ == "__main__":

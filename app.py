@@ -8,10 +8,10 @@ from fastapi import FastAPI, HTTPException
 from fastapi.middleware.cors import CORSMiddleware
 from contextlib import asynccontextmanager
 from pydantic import BaseModel
-from mlflow import MlflowClient
 from dotenv import load_dotenv
 
 from inference import Inference
+from minio_storage import load, production_pointer_key
 from database import create_tables
 from celery_app import log_predictions          # ← Celery task
 from monitoring import (
@@ -71,15 +71,9 @@ class MonitorRequest(BaseModel):
 # ── MLflow helpers ────────────────────────────────────────────────────────────
 
 def get_best_model_info() -> tuple[str, str]:
-    client = MlflowClient()
-    for model in client.search_registered_models():
-        try:
-            version = client.get_model_version_by_alias(model.name, "production")
-            if version:
-                return version.name, version.version
-        except Exception:
-            continue
-    raise ValueError("No model found with production alias")
+    """Read the promoted model from the pointer written by the promotion gate."""
+    pointer = load(production_pointer_key())
+    return pointer["model_name"], pointer["version"]
 
 
 # ── Inference loader ──────────────────────────────────────────────────────────

@@ -1,6 +1,6 @@
 from abc import ABC, abstractmethod
 import optuna
-from sklearn.metrics import roc_auc_score
+from sklearn.metrics import average_precision_score
 from xgboost import XGBClassifier
 from sklearn.ensemble import RandomForestClassifier
 from sklearn.linear_model import LogisticRegression
@@ -36,7 +36,7 @@ class BaseTuner(ModelBuilder):
         model = self.build_model(trial)
         model.fit(X_train, y_train)
         y_proba = model.predict_proba(X_val)[:, 1]
-        return roc_auc_score(y_val, y_proba)
+        return average_precision_score(y_val, y_proba)
 
     def tune(self, X_train, y_train, X_val, y_val, n_trials: int = 50):
         """
@@ -54,7 +54,9 @@ class BaseTuner(ModelBuilder):
         if not isinstance(n_trials, int) or n_trials < 1:
             raise ValueError("n_trials must be a positive integer")
 
-        study = optuna.create_study(direction="maximize")
+        study = optuna.create_study(
+            direction="maximize", sampler=optuna.samplers.TPESampler(seed=42)
+        )
         study.optimize(
             lambda trial: self._objective(trial, X_train, y_train, X_val, y_val),
             n_trials=n_trials,
@@ -69,13 +71,14 @@ class BaseTuner(ModelBuilder):
 class XGBoostTuner(BaseTuner):
     def build_model(self, trial: optuna.Trial):
         return XGBClassifier(
-            n_estimators=trial.suggest_int("n_estimators", 100, 500),
-            max_depth=trial.suggest_int("max_depth", 3, 10),
-            learning_rate=trial.suggest_float("learning_rate", 0.01, 0.3),
+            n_estimators=trial.suggest_int("n_estimators", 100, 600),
+            max_depth=trial.suggest_int("max_depth", 2, 8),
+            learning_rate=trial.suggest_float("learning_rate", 0.01, 0.3, log=True),
             subsample=trial.suggest_float("subsample", 0.6, 1.0),
             colsample_bytree=trial.suggest_float("colsample_bytree", 0.6, 1.0),
+            min_child_weight=trial.suggest_float("min_child_weight", 1, 20),
             random_state=42,
-            eval_metric="auc"
+            n_jobs=-1,
         )
 
 
@@ -86,7 +89,8 @@ class RandomForestTuner(BaseTuner):
             max_depth=trial.suggest_int("max_depth", 3, 20),
             min_samples_split=trial.suggest_int("min_samples_split", 2, 10),
             min_samples_leaf=trial.suggest_int("min_samples_leaf", 1, 5),
-            random_state=42
+            random_state=42,
+            n_jobs=-1,
         )
 
 

@@ -59,6 +59,11 @@ class StoragePort(ABC):
         """Retrieve parquet artifact by key and deserialize as DataFrame."""
         ...
 
+    @abstractmethod
+    def exists(self, key: str) -> bool:
+        """Return True if an artifact is stored at key."""
+        ...
+
 
 # ─────────────────────────────────────────────
 # ADAPTER
@@ -129,18 +134,51 @@ class MinIOAdapter(StoragePort):
         self._client().upload_fileobj(buf, self.bucket, key)
         return f"s3://{self.bucket}/{key}"
 
-    def save_parquet(df, key: str) -> str:
-        return StorageSingleton.get().save_parquet(df, key)
-    
     def load_parquet(self, key: str) -> pd.DataFrame:
         import io
         buf = io.BytesIO()
         self._client().download_fileobj(self.bucket, key, buf)
         buf.seek(0)
         return pd.read_parquet(buf)
-    
+
+    def exists(self, key: str) -> bool:
+        from botocore.exceptions import ClientError
+        try:
+            self._client().head_object(Bucket=self.bucket, Key=key)
+            return True
+        except ClientError as e:
+            if e.response.get("Error", {}).get("Code") in ("404", "NoSuchKey", "NotFound"):
+                return False
+            raise
+
+
+class LocalFileStorage(StoragePort):
+    """Stores artifacts on local disk, for tests and small deployments without MinIO."""
+
+    def __init__(self, root: str):
+        self.root = root
+
+    def _path(self, key: str) -> str:
+        path = os.path.join(self.root, *key.split("/"))
+        os.makedirs(os.path.dirname(path), exist_ok=True)
+        return path
+
+    def save(self, obj, key: str) -> str:
+        joblib.dump(obj, self._path(key))
+        return f"file://{self._path(key)}"
+
+    def load(self, key: str):
+        return joblib.load(self._path(key))
+
+    def save_parquet(self, df: pd.DataFrame, key: str) -> str:
+        df.to_parquet(self._path(key), index=False)
+        return f"file://{self._path(key)}"
+
     def load_parquet(self, key: str) -> pd.DataFrame:
-        return StorageSingleton.get().load_parquet(key)
+        return pd.read_parquet(self._path(key))
+
+    def exists(self, key: str) -> bool:
+        return os.path.exists(self._path(key))
 
 # ─────────────────────────────────────────────
 # SINGLETON
@@ -154,7 +192,8 @@ class StorageSingleton:
     @classmethod
     def get(cls) -> StoragePort:
         if cls._instance is None:
-            cls._instance = MinIOAdapter()
+            root = os.getenv("LOCAL_ARTIFACT_DIR")
+            cls._instance = LocalFileStorage(root) if root else MinIOAdapter()
         return cls._instance
 
 
@@ -172,6 +211,17 @@ def preprocessor_key() -> str:
 def clip_boundary_key() -> str:
     return "clip_boundary/clip_boundary.pkl"
 
+def explainer_key(name: str) -> str:
+    return f"explainers/{name}_explainer.pkl"
+
+# Candidates stay here until the promotion gate approves them, so training
+# can never overwrite the artifacts the API is serving.
+def candidate_key(production_key: str) -> str:
+    return f"candidates/{production_key}"
+
+def production_pointer_key() -> str:
+    return "production/current.pkl"
+
 
 # ─────────────────────────────────────────────
 # MODULE-LEVEL API
@@ -184,3 +234,9 @@ def save(obj, key: str) -> str:
 
 def load(key: str):
     return StorageSingleton.get().load(key)
+
+def save_parquet(df: pd.DataFrame, key: str) -> str:
+    return StorageSingleton.get().save_parquet(df, key)
+
+def load_parquet(key: str) -> pd.DataFrame:
+    return StorageSingleton.get().load_parquet(key)
